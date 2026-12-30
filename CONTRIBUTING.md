@@ -4,7 +4,7 @@ Thank you for contributing to `myhata-ci`.
 
 ## Prerequisites
 
-- Go 1.24+
+- Go 1.27+
 - Docker Desktop or Docker Engine
 - `git`
 

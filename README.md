@@ -44,7 +44,7 @@ go install github.com/sidehansomnia/myhata-ci/cmd/myhata-ci@latest
 
 ### Prerequisites
 
-- Go 1.24+
+- Go 1.27+
 - Docker Engine or Docker Desktop
 - `git` (and `ssh`/`scp` only if using `L8_DEPLOY`)
 
