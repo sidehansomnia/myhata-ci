@@ -27,6 +27,7 @@ import (
 
 const (
 	GoGateImage            = "myhata-ci-go-gate:1.27"
+	PrebuiltGoGateImage    = "ghcr.io/sidehansomnia/myhata-ci-go-gate:1.27"
 	PostgresImage          = "postgres:16-alpine"
 	NodeImage              = "node:22-alpine"
 	TrivyImage             = "aquasec/trivy@sha256:cffe3f5161a47a6823fbd23d985795b3ed72a4c806da4c4df16266c02accdd6f"
@@ -807,6 +808,16 @@ exit $RC`
 		}
 	}
 
+	if l1Checks := customChecksForLayer(p, "L1"); len(l1Checks) > 0 {
+		ccNotes, ccFailed := runBoundedParallel(l1Checks, defaultCompanionWorkers, func(idx int, cc model.CustomCheck) (string, bool) {
+			return runCustomCheck(ctx, runID, srcMount, "L1", idx, cc)
+		})
+		notes = append(notes, ccNotes...)
+		if ccFailed {
+			failed = true
+		}
+	}
+
 	status := model.StatusPass
 	summary := "gofmt, LF, shellcheck, hadolint, gitleaks clean"
 	if failed {
@@ -987,6 +998,16 @@ fi`
 		}
 	}
 
+	if l2Checks := customChecksForLayer(p, "L2"); len(l2Checks) > 0 {
+		ccNotes, ccFailed := runBoundedParallel(l2Checks, defaultCompanionWorkers, func(idx int, cc model.CustomCheck) (string, bool) {
+			return runCustomCheck(ctx, runID, srcMount, "L2", idx, cc)
+		})
+		notes = append(notes, ccNotes...)
+		if ccFailed {
+			failed = true
+		}
+	}
+
 	status := model.StatusPass
 	summary := "go vet, prod-critical & advisory golangci-lint, and secrules clean"
 	if failed {
@@ -1012,6 +1033,65 @@ fi`
 type companionTask struct {
 	label string
 	run   func() (string, bool)
+}
+
+func customChecksForLayer(p model.ProjectProfile, layer string) []model.CustomCheck {
+	want := strings.ToUpper(strings.TrimSpace(layer))
+	var out []model.CustomCheck
+	for _, cc := range p.CustomChecks {
+		ccLayer := strings.ToUpper(strings.TrimSpace(cc.Layer))
+		if ccLayer == "" {
+			ccLayer = "L3"
+		}
+		if ccLayer == want {
+			out = append(out, cc)
+		}
+	}
+	return out
+}
+
+func buildCustomCheckDockerArgs(srcMount string, c model.CustomCheck) []string {
+	args := []string{
+		"--rm",
+		"-v", srcMount + ":/src:ro",
+	}
+	if vol := strings.TrimSpace(c.CacheVolume); vol != "" {
+		args = append(args, "-v", vol+":/cache", "-e", "MYHATA_CI_CACHE=/cache")
+	}
+	if len(c.Env) > 0 {
+		keys := make([]string, 0, len(c.Env))
+		for k := range c.Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			args = append(args, "-e", k+"="+c.Env[k])
+		}
+	}
+	subDir := "/src"
+	if d := strings.TrimPrefix(strings.TrimSuffix(filepath.ToSlash(strings.TrimSpace(c.Dir)), "/"), "/"); d != "" && d != "." {
+		subDir = "/src/" + d
+	}
+	if c.Writable {
+		copyScript := `set -eu; mkdir -p /tmp/work; tar -C "` + subDir + `" --exclude=.git --exclude=node_modules --exclude=target -cf - . | tar -C /tmp/work -xf -; cd /tmp/work; sh -c "$1"`
+		args = append(args, c.Image, "sh", "-c", copyScript, "_", c.Cmd)
+	} else {
+		args = append(args, "-w", subDir, c.Image, "sh", "-c", c.Cmd)
+	}
+	return args
+}
+
+func runCustomCheck(ctx context.Context, runID, srcMount, layerTag string, idx int, c model.CustomCheck) (string, bool) {
+	if vol := strings.TrimSpace(c.CacheVolume); vol != "" {
+		_ = dockerexec.EnsureVolume(ctx, vol)
+	}
+	timeout := 5 * time.Minute
+	if c.TimeoutMinutes > 0 {
+		timeout = time.Duration(c.TimeoutMinutes) * time.Minute
+	}
+	name := fmt.Sprintf("myhata-ci-%s-cc-%s-%d", strings.ToLower(layerTag), runID, idx)
+	res, err := dockerexec.DockerRunManaged(ctx, timeout, name, buildCustomCheckDockerArgs(srcMount, c)...)
+	return fmt.Sprintf("=== CUSTOM CHECK %s (%s) ===\n%s", c.Name, c.Image, res.Combined()), err == nil
 }
 
 func runL3TestRace(ctx context.Context, p model.ProjectProfile, runID, srcMount string) model.GateResult {
@@ -1300,6 +1380,17 @@ javac -encoding UTF-8 -d /tmp/andwork/classes "${JAVA_SRCS[@]}"
 				pyArgs = append(pyArgs, GoGateImage, "bash", "-c", cmd)
 				pyRes, pyErr := dockerexec.DockerRunManaged(ctx, 5*time.Minute, fmt.Sprintf("myhata-ci-l3-py-%s-%d", runID, pyIdx), pyArgs...)
 				return fmt.Sprintf("=== PYTHON SUITE %s ===\n%s", ps.Name, pyRes.Combined()), pyErr == nil
+			},
+		})
+	}
+
+	for ccIdx, cc := range customChecksForLayer(p, "L3") {
+		ccIdx := ccIdx
+		cc := cc
+		tasks = append(tasks, companionTask{
+			label: "custom:" + cc.Name,
+			run: func() (string, bool) {
+				return runCustomCheck(ctx, runID, srcMount, "L3", ccIdx, cc)
 			},
 		})
 	}

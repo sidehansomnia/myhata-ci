@@ -79,6 +79,18 @@ type PythonSuite struct {
 	Env     map[string]string `json:"env,omitempty"`
 }
 
+type CustomCheck struct {
+	Name           string            `json:"name"`
+	Layer          string            `json:"layer,omitempty"` // "L1" | "L2" | "L3" (default "L3")
+	Dir            string            `json:"dir,omitempty"`
+	Image          string            `json:"image"`
+	Cmd            string            `json:"cmd"`
+	Env            map[string]string `json:"env,omitempty"`
+	TimeoutMinutes int               `json:"timeout_minutes,omitempty"`
+	CacheVolume    string            `json:"cache_volume,omitempty"`
+	Writable       bool              `json:"writable,omitempty"`
+}
+
 type BrowserE2EConfig struct {
 	Dir            string            `json:"dir"`
 	Image          string            `json:"image,omitempty"`
@@ -123,6 +135,7 @@ type ProjectProfile struct {
 	WebAuditOmitDev           *bool             `json:"web_audit_omit_dev,omitempty"`
 	WebSuites                 []WebSuite        `json:"web_suites,omitempty"`
 	PythonSuites              []PythonSuite     `json:"python_suites,omitempty"`
+	CustomChecks              []CustomCheck     `json:"custom_checks,omitempty"`
 	NodeImage                 string            `json:"node_image,omitempty"`
 	AndroidDir                string            `json:"android_dir,omitempty"`
 	AndroidPackage            string            `json:"android_package,omitempty"`
@@ -386,6 +399,38 @@ func (p *ProjectProfile) Validate() error {
 			}
 			if strings.ContainsRune(v, '\x00') {
 				return fmt.Errorf("python_suites[%d].env[%s] contains NUL byte", i, k)
+			}
+		}
+	}
+	for i, cc := range p.CustomChecks {
+		if strings.TrimSpace(cc.Name) == "" || strings.ContainsAny(cc.Name, "\r\n\x00") {
+			return fmt.Errorf("custom_checks[%d].name invalid: %q", i, cc.Name)
+		}
+		layer := strings.ToUpper(strings.TrimSpace(cc.Layer))
+		if layer != "" && layer != "L1" && layer != "L2" && layer != "L3" {
+			return fmt.Errorf("custom_checks[%d].layer unsupported: %q (valid: L1, L2, L3)", i, cc.Layer)
+		}
+		if !isSafeRelPath(cc.Dir) {
+			return fmt.Errorf("custom_checks[%d].dir invalid: %q", i, cc.Dir)
+		}
+		if strings.TrimSpace(cc.Image) == "" || !isSafeContainerImage(cc.Image) {
+			return fmt.Errorf("custom_checks[%d].image invalid: %q", i, cc.Image)
+		}
+		if strings.TrimSpace(cc.Cmd) == "" || strings.ContainsAny(cc.Cmd, "\r\n\x00") {
+			return fmt.Errorf("custom_checks[%d].cmd invalid", i)
+		}
+		if cc.TimeoutMinutes < 0 || cc.TimeoutMinutes > 30 {
+			return fmt.Errorf("custom_checks[%d].timeout_minutes must be 0..30", i)
+		}
+		if cc.CacheVolume != "" && !validSlugRe.MatchString(cc.CacheVolume) {
+			return fmt.Errorf("custom_checks[%d].cache_volume invalid: %q", i, cc.CacheVolume)
+		}
+		for k, v := range cc.Env {
+			if !safeEnvVarRe.MatchString(k) {
+				return fmt.Errorf("custom_checks[%d].env key invalid: %q", i, k)
+			}
+			if strings.ContainsRune(v, '\x00') {
+				return fmt.Errorf("custom_checks[%d].env[%s] contains NUL byte", i, k)
 			}
 		}
 	}

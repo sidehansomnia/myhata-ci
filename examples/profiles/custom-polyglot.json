@@ -1,0 +1,83 @@
+{
+  "name": "acme-polyglot",
+  "repo_path": "/srv/repos/acme-polyglot",
+  "dockerfile": "Dockerfile",
+  "docker_build_mode": "multistage",
+  "runtime_port": 3000,
+  "runtime_user": "10001:10001",
+  "require_non_root_image": true,
+  "trivy_ignore_unfixed": false,
+  "runtime_env": {
+    "PORT": "3000",
+    "RUST_LOG": "info"
+  },
+  "health_path": "/healthz",
+  "custom_checks": [
+    {
+      "name": "rust-fmt",
+      "layer": "L1",
+      "dir": "services/core",
+      "image": "rust:1.85-bookworm",
+      "cmd": "cargo fmt --check",
+      "timeout_minutes": 5
+    },
+    {
+      "name": "rust-clippy",
+      "layer": "L2",
+      "dir": "services/core",
+      "image": "rust:1.85-bookworm",
+      "cmd": "cargo clippy --all-targets -- -D warnings",
+      "env": {
+        "CARGO_HOME": "/cache/cargo",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "cache_volume": "myhata-ci-cargo",
+      "writable": true,
+      "timeout_minutes": 10
+    },
+    {
+      "name": "rust-test",
+      "layer": "L3",
+      "dir": "services/core",
+      "image": "rust:1.85-bookworm",
+      "cmd": "cargo test --locked",
+      "env": {
+        "CARGO_HOME": "/cache/cargo",
+        "CARGO_TERM_COLOR": "never"
+      },
+      "cache_volume": "myhata-ci-cargo",
+      "writable": true,
+      "timeout_minutes": 10
+    },
+    {
+      "name": "python-scripts",
+      "layer": "L3",
+      "dir": "scripts",
+      "image": "python:3.12-slim",
+      "cmd": "python3 -m unittest discover -v",
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1"
+      },
+      "timeout_minutes": 5
+    },
+    {
+      "name": "node-worker",
+      "layer": "L3",
+      "dir": "worker",
+      "image": "node:22-alpine",
+      "cmd": "npm ci --no-audit --no-fund && npm test",
+      "writable": true,
+      "cache_volume": "myhata-ci-npm",
+      "timeout_minutes": 5
+    }
+  ],
+  "smoke_probes": [
+    {
+      "name": "healthz_ok",
+      "method": "GET",
+      "path": "/healthz",
+      "expect_status": [200],
+      "expect_contains": ["ok"]
+    }
+  ]
+}

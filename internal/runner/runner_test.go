@@ -368,6 +368,78 @@ func TestMergeAppEnv(t *testing.T) {
 	}
 }
 
+func TestCustomChecksForLayerAndArgs(t *testing.T) {
+	p := model.ProjectProfile{
+		CustomChecks: []model.CustomCheck{
+			{Name: "fmt", Layer: "l1", Image: "alpine:3.21", Cmd: "echo fmt"},
+			{Name: "clippy", Layer: "L2", Image: "rust:1.85-bookworm", Cmd: "cargo clippy"},
+			{Name: "unit-default", Image: "alpine:3.21", Cmd: "echo def"},
+			{Name: "unit-explicit", Layer: " L3 ", Image: "python:3.12-slim", Cmd: "pytest"},
+		},
+	}
+
+	l1 := customChecksForLayer(p, "L1")
+	if len(l1) != 1 || l1[0].Name != "fmt" {
+		t.Fatalf("L1 custom checks = %+v, want [fmt]", l1)
+	}
+	l2 := customChecksForLayer(p, "L2")
+	if len(l2) != 1 || l2[0].Name != "clippy" {
+		t.Fatalf("L2 custom checks = %+v, want [clippy]", l2)
+	}
+	l3 := customChecksForLayer(p, "L3")
+	if len(l3) != 2 || l3[0].Name != "unit-default" || l3[1].Name != "unit-explicit" {
+		t.Fatalf("L3 custom checks = %+v, want [unit-default unit-explicit]", l3)
+	}
+
+	roArgs := buildCustomCheckDockerArgs("myhata-ci-src-demo", model.CustomCheck{
+		Name:  "ro-check",
+		Dir:   "sub/dir",
+		Image: "alpine:3.21",
+		Cmd:   "ls -la",
+		Env:   map[string]string{"Z_VAR": "2", "A_VAR": "1"},
+	})
+	roJoined := joinSpace(roArgs)
+	for _, want := range []string{
+		"--rm",
+		"-v myhata-ci-src-demo:/src:ro",
+		"-e A_VAR=1 -e Z_VAR=2",
+		"-w /src/sub/dir",
+		"alpine:3.21 sh -c ls -la",
+	} {
+		if !containsSubstr(roJoined, want) {
+			t.Fatalf("roArgs missing %q in %v", want, roArgs)
+		}
+	}
+
+	rwArgs := buildCustomCheckDockerArgs("myhata-ci-src-demo", model.CustomCheck{
+		Name:        "rw-check",
+		Dir:         "crates/api",
+		Image:       "rust:1.85-bookworm",
+		Cmd:         "cargo test --locked",
+		CacheVolume: "myhata-ci-cargo",
+		Writable:    true,
+		Env:         map[string]string{"B_FLAG": "yes", "A_FLAG": "1"},
+	})
+	rwJoined := joinSpace(rwArgs)
+	for _, want := range []string{
+		"-v myhata-ci-src-demo:/src:ro",
+		"-v myhata-ci-cargo:/cache",
+		"-e MYHATA_CI_CACHE=/cache",
+		"-e A_FLAG=1 -e B_FLAG=yes",
+		"tar -C \"/src/crates/api\"",
+		"sh -c \"$1\"",
+		"rust:1.85-bookworm sh -c",
+		"_ cargo test --locked",
+	} {
+		if !containsSubstr(rwJoined, want) {
+			t.Fatalf("rwArgs missing %q in %v", want, rwArgs)
+		}
+	}
+	if containsSubstr(rwJoined, "cargo test --locked;") {
+		t.Fatalf("writable command must be passed via positional arg, not shell-interpolated: %v", rwArgs)
+	}
+}
+
 func joinSpace(ss []string) string {
 	out := ""
 	for i, s := range ss {

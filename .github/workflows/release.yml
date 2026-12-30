@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  test:
+    name: Verify (Linux -race)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: false
+      - name: Check formatting
+        run: |
+          UNFMT=$(gofmt -l .)
+          if [ -n "$UNFMT" ]; then
+            echo "Unformatted files:"
+            echo "$UNFMT"
+            exit 1
+          fi
+      - name: Vet
+        run: go vet ./...
+      - name: Unit & race tests
+        run: go test -race -count=1 ./...
+
+  docker-gate:
+    name: Build & Push go-gate Image (GHCR)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push ghcr.io/sidehansomnia/myhata-ci-go-gate
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ./images
+          file: ./images/Dockerfile.go-gate
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/myhata-ci-go-gate:1.27
+            ghcr.io/${{ github.repository_owner }}/myhata-ci-go-gate:latest
+            ${{ startsWith(github.ref, 'refs/tags/v') && format('ghcr.io/{0}/myhata-ci-go-gate:{1}', github.repository_owner, github.ref_name) || '' }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release-binaries:
+    name: Cross-Compile & Publish Release
+    needs: [test, docker-gate]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: false
+      - name: Build cross-platform archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          targets=(
+            "linux amd64 tar.gz"
+            "linux arm64 tar.gz"
+            "darwin amd64 tar.gz"
+            "darwin arm64 tar.gz"
+            "windows amd64 zip"
+          )
+
+          for entry in "${targets[@]}"; do
+            read -r GOOS GOARCH EXT <<< "$entry"
+            STAGE="dist/stage-${GOOS}-${GOARCH}"
+            mkdir -p "$STAGE"
+            BIN_NAME="myhata-ci"
+            if [ "$GOOS" = "windows" ]; then
+              BIN_NAME="myhata-ci.exe"
+            fi
+            echo "Building ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags "-s -w -X main.Version=${TAG}" \
+              -o "${STAGE}/${BIN_NAME}" ./cmd/myhata-ci
+            cp LICENSE README.md "$STAGE/"
+            ARCHIVE="myhata-ci_${TAG}_${GOOS}_${GOARCH}.${EXT}"
+            if [ "$EXT" = "zip" ]; then
+              (cd "$STAGE" && zip -q "../${ARCHIVE}" "$BIN_NAME" LICENSE README.md)
+            else
+              tar -C "$STAGE" -czf "dist/${ARCHIVE}" "$BIN_NAME" LICENSE README.md
+            fi
+            rm -rf "$STAGE"
+          done
+
+          (cd dist && sha256sum myhata-ci_* > checksums.txt)
+          ls -lh dist/
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --title "$TAG" \
+            --generate-notes

@@ -226,3 +226,26 @@ func TestShouldFailOnWarn(t *testing.T) {
 		t.Fatalf("deploy must ALWAYS fail on WARN regardless of allow-warn/strict-warn")
 	}
 }
+
+func TestNormalizeInitArgs(t *testing.T) {
+	in := []string{"./my-repo", "--name", "demo-app", "--out", "profiles/demo.json", "--force", "--print"}
+	want := []string{"--name", "demo-app", "--out", "profiles/demo.json", "--force", "--print", "./my-repo"}
+	got := normalizeArgsWithValueFlags(in, initValueFlags)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("normalizeArgsWithValueFlags(%v) = %v, want %v", in, got, want)
+	}
+}
+
+func TestResolveGoGatePullImageAndVersion(t *testing.T) {
+	t.Setenv("MYHATA_CI_GO_GATE_IMAGE", "")
+	if got := resolveGoGatePullImage(); got != runner.PrebuiltGoGateImage {
+		t.Fatalf("default pull image = %q, want %q", got, runner.PrebuiltGoGateImage)
+	}
+	t.Setenv("MYHATA_CI_GO_GATE_IMAGE", "registry.example.com/team/go-gate:1.27")
+	if got := resolveGoGatePullImage(); got != "registry.example.com/team/go-gate:1.27" {
+		t.Fatalf("override pull image = %q", got)
+	}
+	if got := formatVersion("v1.0.0"); got != "myhata-ci v1.0.0" {
+		t.Fatalf("formatVersion = %q, want %q", got, "myhata-ci v1.0.0")
+	}
+}

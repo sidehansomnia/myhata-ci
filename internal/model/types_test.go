@@ -118,6 +118,7 @@ func TestValidateProfileWebSuitesAndExampleProfiles(t *testing.T) {
 		filepath.Join("..", "..", "examples", "profiles", "go-api.json"),
 		filepath.Join("..", "..", "examples", "profiles", "go-postgres-spa.json"),
 		filepath.Join("..", "..", "examples", "profiles", "go-with-deploy.json"),
+		filepath.Join("..", "..", "examples", "profiles", "custom-polyglot.json"),
 	} {
 		if _, err := LoadProfile(ex); err != nil {
 			t.Fatalf("example profile %s failed load: %v", ex, err)
@@ -389,6 +390,87 @@ func TestValidateStrictHighSignalProfileFields(t *testing.T) {
 			tc.mod(&cp)
 			if err := cp.Validate(); err == nil {
 				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidateCustomChecks(t *testing.T) {
+	base := func() ProjectProfile {
+		return ProjectProfile{
+			Name:            "acme-polyglot",
+			RepoPath:        "/srv/repos/acme-polyglot",
+			Dockerfile:      "Dockerfile",
+			DockerBuildMode: "multistage",
+			RuntimePort:     8080,
+			CustomChecks: []CustomCheck{
+				{
+					Name:           "fmt-check",
+					Layer:          "L1",
+					Image:          "rust:1.85-bookworm",
+					Cmd:            "cargo fmt --check",
+					TimeoutMinutes: 5,
+				},
+				{
+					Name:           "clippy",
+					Layer:          "L2",
+					Dir:            "crates/api",
+					Image:          "rust:1.85-bookworm",
+					Cmd:            "cargo clippy -- -D warnings",
+					Env:            map[string]string{"CARGO_TERM_COLOR": "never"},
+					CacheVolume:    "myhata-ci-cargo",
+					Writable:       true,
+					TimeoutMinutes: 10,
+				},
+				{
+					Name:  "default-layer-unit",
+					Image: "alpine:3.21",
+					Cmd:   "sh scripts/check.sh",
+				},
+				{
+					Name:  "l3-explicit",
+					Layer: "L3",
+					Image: "python:3.12-slim",
+					Cmd:   "python3 -m unittest discover -v",
+				},
+			},
+		}
+	}
+	p := base()
+	if err := p.Validate(); err != nil {
+		t.Fatalf("expected valid custom_checks profile, got %v", err)
+	}
+
+	bad := []struct {
+		name string
+		mod  func(*CustomCheck)
+	}{
+		{"empty name", func(c *CustomCheck) { c.Name = "  " }},
+		{"newline in name", func(c *CustomCheck) { c.Name = "bad\nname" }},
+		{"nul in name", func(c *CustomCheck) { c.Name = "bad\x00name" }},
+		{"unsupported layer L4", func(c *CustomCheck) { c.Layer = "L4" }},
+		{"unsupported layer L9", func(c *CustomCheck) { c.Layer = "L9" }},
+		{"traversal dir", func(c *CustomCheck) { c.Dir = "../escape" }},
+		{"empty image", func(c *CustomCheck) { c.Image = "  " }},
+		{"shell metachar image", func(c *CustomCheck) { c.Image = "alpine:3.21;id" }},
+		{"empty cmd", func(c *CustomCheck) { c.Cmd = "  " }},
+		{"newline in cmd", func(c *CustomCheck) { c.Cmd = "echo ok\nid" }},
+		{"nul in cmd", func(c *CustomCheck) { c.Cmd = "echo\x00ok" }},
+		{"invalid env key", func(c *CustomCheck) { c.Env = map[string]string{"bad-key": "1"} }},
+		{"nul in env value", func(c *CustomCheck) { c.Env = map[string]string{"GOOD_KEY": "a\x00b"} }},
+		{"negative timeout", func(c *CustomCheck) { c.TimeoutMinutes = -1 }},
+		{"excessive timeout", func(c *CustomCheck) { c.TimeoutMinutes = 31 }},
+		{"traversal cache_volume", func(c *CustomCheck) { c.CacheVolume = "../bad" }},
+		{"uppercase cache_volume", func(c *CustomCheck) { c.CacheVolume = "UPPER_VOL" }},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := base()
+			c := cp.CustomChecks[1]
+			tc.mod(&c)
+			cp.CustomChecks = []CustomCheck{c}
+			if err := cp.Validate(); err == nil {
+				t.Fatalf("expected validation error for custom_checks %s, got nil", tc.name)
 			}
 		})
 	}

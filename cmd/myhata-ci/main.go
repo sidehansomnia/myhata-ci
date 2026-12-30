@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -12,9 +14,39 @@ import (
 	"time"
 
 	"github.com/sidehansomnia/myhata-ci/internal/dockerexec"
+	"github.com/sidehansomnia/myhata-ci/internal/initgen"
 	"github.com/sidehansomnia/myhata-ci/internal/model"
 	"github.com/sidehansomnia/myhata-ci/internal/runner"
 )
+
+// Version is injected at release build time via -ldflags "-X main.Version=...".
+var Version = "dev"
+
+var (
+	runValueFlags = map[string]bool{
+		"-layers": true, "--layers": true,
+		"-image": true, "--image": true,
+	}
+	initValueFlags = map[string]bool{
+		"-name": true, "--name": true,
+		"-out": true, "--out": true,
+	}
+)
+
+func formatVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		v = "dev"
+	}
+	return "myhata-ci " + v
+}
+
+func resolveGoGatePullImage() string {
+	if env := strings.TrimSpace(os.Getenv("MYHATA_CI_GO_GATE_IMAGE")); env != "" {
+		return env
+	}
+	return runner.PrebuiltGoGateImage
+}
 
 func detectCIRoot() string {
 	if env := strings.TrimSpace(os.Getenv("MYHATA_CI_ROOT")); env != "" {
@@ -45,16 +77,48 @@ func resolveProfilePath(ciRoot, target string) string {
 	return filepath.Join(ciRoot, "profiles", target)
 }
 
-func cmdInitImages(ctx context.Context, ciRoot string) int {
+func cmdInitImages(ctx context.Context, ciRoot string, buildLocal bool) int {
 	dfDir := filepath.Join(ciRoot, "images")
 	dfPath := filepath.Join(dfDir, "Dockerfile.go-gate")
-	fmt.Printf("Building %s from %s...\n", runner.GoGateImage, dfPath)
-	res, err := dockerexec.Docker(ctx, 15*time.Minute, "build", "-f", dfPath, "-t", runner.GoGateImage, dfDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "build %s failed:\n%s\n", runner.GoGateImage, res.Combined())
-		return 1
+	_, dfErr := os.Stat(dfPath)
+	hasLocalDF := dfErr == nil
+
+	if buildLocal {
+		if !hasLocalDF {
+			fmt.Fprintf(os.Stderr, "error: --build-local requires %s\n", dfPath)
+			return 1
+		}
+		fmt.Printf("Building %s from %s...\n", runner.GoGateImage, dfPath)
+		res, err := dockerexec.Docker(ctx, 15*time.Minute, "build", "-f", dfPath, "-t", runner.GoGateImage, dfDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "build %s failed:\n%s\n", runner.GoGateImage, res.Combined())
+			return 1
+		}
+		fmt.Printf("Built %s (%dms)\n", runner.GoGateImage, res.DurationMS)
+	} else {
+		pullImg := resolveGoGatePullImage()
+		fmt.Printf("Pulling pre-built %s...\n", pullImg)
+		pRes, pErr := dockerexec.Docker(ctx, 10*time.Minute, "pull", pullImg)
+		if pErr == nil {
+			tRes, tErr := dockerexec.Docker(ctx, 30*time.Second, "tag", pullImg, runner.GoGateImage)
+			if tErr != nil {
+				fmt.Fprintf(os.Stderr, "tag %s -> %s failed:\n%s\n", pullImg, runner.GoGateImage, tRes.Combined())
+				return 1
+			}
+			fmt.Printf("Pulled and tagged %s (%dms)\n", runner.GoGateImage, pRes.DurationMS)
+		} else if hasLocalDF {
+			fmt.Printf("Pre-built pull failed (%s); falling back to local build from %s...\n", strings.TrimSpace(pRes.Stderr), dfPath)
+			res, err := dockerexec.Docker(ctx, 15*time.Minute, "build", "-f", dfPath, "-t", runner.GoGateImage, dfDir)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "build %s failed:\n%s\n", runner.GoGateImage, res.Combined())
+				return 1
+			}
+			fmt.Printf("Built %s (%dms)\n", runner.GoGateImage, res.DurationMS)
+		} else {
+			fmt.Fprintf(os.Stderr, "pull %s failed and no local %s found:\n%s\n", pullImg, dfPath, pRes.Combined())
+			return 1
+		}
 	}
-	fmt.Printf("Built %s (%dms)\n", runner.GoGateImage, res.DurationMS)
 
 	imgs := []string{runner.PostgresImage, runner.NodeImage, runner.TrivyImage, runner.JavaImage}
 	seen := make(map[string]bool, len(imgs))
@@ -73,6 +137,9 @@ func cmdInitImages(ctx context.Context, ciRoot string) int {
 			extras := []string{strings.TrimSpace(p.PostgresImage), strings.TrimSpace(p.NodeImage)}
 			if p.BrowserE2E != nil {
 				extras = append(extras, strings.TrimSpace(p.BrowserE2E.Image))
+			}
+			for _, cc := range p.CustomChecks {
+				extras = append(extras, strings.TrimSpace(cc.Image))
 			}
 			for _, extra := range extras {
 				if extra != "" && !seen[extra] {
@@ -125,7 +192,7 @@ func resolveShipPublishGitHub(flagVal, flagSet, dryRun bool) bool {
 	return !dryRun
 }
 
-func normalizeRunArgs(args []string) []string {
+func normalizeArgsWithValueFlags(args []string, valueFlags map[string]bool) []string {
 	var flagArgs, posArgs []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -133,7 +200,7 @@ func normalizeRunArgs(args []string) []string {
 			posArgs = append(posArgs, args[i:]...)
 			break
 		}
-		if arg == "-layers" || arg == "--layers" || arg == "-image" || arg == "--image" {
+		if valueFlags[arg] {
 			flagArgs = append(flagArgs, arg)
 			if i+1 < len(args) {
 				i++
@@ -148,6 +215,10 @@ func normalizeRunArgs(args []string) []string {
 		posArgs = append(posArgs, arg)
 	}
 	return append(flagArgs, posArgs...)
+}
+
+func normalizeRunArgs(args []string) []string {
+	return normalizeArgsWithValueFlags(args, runValueFlags)
 }
 
 func shouldFailOnWarn(strictWarnFlag, allowWarnFlag, deploy bool) bool {
@@ -190,7 +261,7 @@ func validateRunOptions(reuseImage string, deploy, dryRun, allowWarn bool, layer
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: myhata-ci <init-images|list|run|ship|run-all> [options]")
+		fmt.Fprintln(os.Stderr, "usage: myhata-ci <init|init-images|list|run|ship|run-all|version> [options]")
 		os.Exit(2)
 	}
 	ciRoot := detectCIRoot()
@@ -198,16 +269,77 @@ func main() {
 	defer cancel()
 
 	switch os.Args[1] {
+	case "version", "--version", "-version":
+		fmt.Println(formatVersion(Version))
+	case "init":
+		fs := flag.NewFlagSet("init", flag.ExitOnError)
+		name := fs.String("name", "", "override generated profile name slug")
+		outPath := fs.String("out", "", "output JSON path (default <ci-root>/profiles/<name>.json)")
+		force := fs.Bool("force", false, "overwrite existing profile file")
+		printOnly := fs.Bool("print", false, "print generated JSON to stdout without writing a file")
+		_ = fs.Parse(normalizeArgsWithValueFlags(os.Args[2:], initValueFlags))
+		if fs.NArg() != 1 {
+			fmt.Fprintln(os.Stderr, "usage: myhata-ci init <repo-path> [--name <slug>] [--out <path>] [--force] [--print]")
+			os.Exit(2)
+		}
+		res, err := initgen.Generate(initgen.Options{
+			RepoPath: fs.Arg(0),
+			Name:     *name,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "init error: %v\n", err)
+			os.Exit(1)
+		}
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(res.Profile); err != nil {
+			fmt.Fprintf(os.Stderr, "init marshal error: %v\n", err)
+			os.Exit(1)
+		}
+		encoded := buf.Bytes()
+		if *printOnly {
+			fmt.Print(string(encoded))
+			return
+		}
+		target := strings.TrimSpace(*outPath)
+		if target == "" {
+			target = filepath.Join(ciRoot, "profiles", res.Profile.Name+".json")
+		}
+		if _, statErr := os.Stat(target); statErr == nil && !*force {
+			fmt.Fprintf(os.Stderr, "error: profile %s already exists (use --force to overwrite or --print to preview)\n", target)
+			os.Exit(1)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "init mkdir error: %v\n", err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(target, encoded, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "init write error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Generated profile: %s\n", target)
+		if len(res.Detected) > 0 {
+			fmt.Printf("Detected: %s\n", strings.Join(res.Detected, ", "))
+		}
+		for _, w := range res.Warnings {
+			fmt.Printf("Warning: %s\n", w)
+		}
+		fmt.Printf("Next: myhata-ci run %s\n", res.Profile.Name)
 	case "init-images":
-		if len(os.Args) != 2 {
-			fmt.Fprintln(os.Stderr, "usage: myhata-ci init-images")
+		fs := flag.NewFlagSet("init-images", flag.ExitOnError)
+		buildLocal := fs.Bool("build-local", false, "build gate image locally from images/Dockerfile.go-gate instead of pulling pre-built GHCR image")
+		_ = fs.Parse(os.Args[2:])
+		if fs.NArg() != 0 {
+			fmt.Fprintln(os.Stderr, "usage: myhata-ci init-images [--build-local]")
 			os.Exit(2)
 		}
 		if _, err := dockerexec.CheckDaemon(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
-		os.Exit(cmdInitImages(ctx, ciRoot))
+		os.Exit(cmdInitImages(ctx, ciRoot, *buildLocal))
 	case "list":
 		if len(os.Args) != 2 {
 			fmt.Fprintln(os.Stderr, "usage: myhata-ci list")
