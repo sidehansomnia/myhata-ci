@@ -34,7 +34,7 @@ jobs:
       - name: Build
         run: go build -o /tmp/myhata-ci ./cmd/myhata-ci
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   build-cross:
     name: Build & Test (${{ matrix.os }})
