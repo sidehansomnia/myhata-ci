@@ -1,0 +1,45 @@
+{
+  "name": "acme-api",
+  "repo_path": "/srv/repos/acme-api",
+  "dockerfile": "Dockerfile",
+  "docker_build_mode": "multistage",
+  "fuzz_seconds": 10,
+  "runtime_port": 8080,
+  "runtime_user": "10001:10001",
+  "require_non_root_image": true,
+  "trivy_ignore_unfixed": false,
+  "runtime_tmpfs": [
+    "/tmp:rw,noexec,nosuid,size=16m"
+  ],
+  "runtime_env": {
+    "PORT": "8080",
+    "LOG_LEVEL": "info"
+  },
+  "health_path": "/healthz",
+  "smoke_probes": [
+    {
+      "name": "healthz_ok",
+      "method": "GET",
+      "path": "/healthz",
+      "expect_status": [200],
+      "expect_contains": ["ok"]
+    },
+    {
+      "name": "readyz_ok",
+      "method": "GET",
+      "path": "/readyz",
+      "expect_status": [200],
+      "expect_contains": ["ready"],
+      "expect_headers": {
+        "X-Content-Type-Options": "nosniff"
+      }
+    },
+    {
+      "name": "private_endpoint_requires_auth",
+      "method": "GET",
+      "path": "/api/admin/status",
+      "expect_status": [401],
+      "forbid_contains": ["secret", "password"]
+    }
+  ]
+}

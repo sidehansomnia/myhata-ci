@@ -1,0 +1,47 @@
+{
+  "name": "acme-deploy",
+  "repo_path": "/srv/repos/acme-deploy",
+  "dockerfile": "Dockerfile",
+  "docker_build_mode": "multistage",
+  "fuzz_seconds": 10,
+  "runtime_port": 8080,
+  "require_non_root_image": true,
+  "trivy_ignore_unfixed": false,
+  "runtime_env": {
+    "APP_ENV": "development",
+    "LISTEN_ADDR": ":8080"
+  },
+  "health_path": "/healthz",
+  "smoke_probes": [
+    {
+      "name": "healthz_ok",
+      "method": "GET",
+      "path": "/healthz",
+      "expect_status": [200],
+      "expect_contains": ["ok"]
+    },
+    {
+      "name": "readyz_ok",
+      "method": "GET",
+      "path": "/readyz",
+      "expect_status": [200],
+      "expect_contains": ["ready"]
+    }
+  ],
+  "deploy": {
+    "ssh_host": "deploy-host",
+    "remote_dir": "/srv/apps/acme-deploy",
+    "compose_file": "docker-compose.yml",
+    "service": "app",
+    "container_name": "acme-deploy-app",
+    "image_name": "acme-deploy:local",
+    "rollback_tag": "acme-deploy:rollback",
+    "backup_script": "scripts/backup-db.sh",
+    "health_url": "http://127.0.0.1:18080/readyz",
+    "post_check_script": "/opt/acme-ops/monitor-readyz.sh",
+    "require_branch": "main",
+    "sync_git": true,
+    "health_timeout_sec": 60,
+    "min_free_disk_gb": 4
+  }
+}

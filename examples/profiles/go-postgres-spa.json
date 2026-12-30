@@ -1,0 +1,94 @@
+{
+  "name": "acme-fullstack",
+  "repo_path": "/srv/repos/acme-fullstack",
+  "github_repo": "your-org/acme-fullstack",
+  "dockerfile": "Dockerfile",
+  "docker_build_mode": "multistage",
+  "docker_build_timeout_minutes": 15,
+  "needs_postgres": true,
+  "postgres_image": "pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061",
+  "postgres_db_name": "acme_ci",
+  "postgres_password": "ci_pg17_password",
+  "postgres_test_env_vars": [
+    "TEST_DATABASE_URL",
+    "APP_PG17_TEST_DSN"
+  ],
+  "node_image": "node:24-alpine",
+  "go_test_flags": [
+    "-timeout",
+    "15m",
+    "-p",
+    "1",
+    "-count=1",
+    "-race",
+    "./..."
+  ],
+  "go_test_timeout_minutes": 20,
+  "fuzz_seconds": 10,
+  "web_suites": [
+    {
+      "name": "web-spa",
+      "dir": "web",
+      "kind": "vite",
+      "typecheck_cmd": "npx tsc --noEmit",
+      "test_cmd": "npx vitest run --maxWorkers=2",
+      "build_cmd": "npm run build",
+      "audit_level": "moderate",
+      "audit_omit_dev": false
+    },
+    {
+      "name": "worker-js",
+      "dir": "deploy/worker",
+      "kind": "node_test",
+      "test_cmd": "node --test tests/*.test.mjs"
+    }
+  ],
+  "python_suites": [
+    {
+      "name": "ml-sidecar",
+      "dir": "deploy/ml-sidecar",
+      "test_cmd": "python3 -m unittest discover -s . -p 'test_*.py' -v",
+      "env": {
+        "TEST_STAGING_DIR": "/tmp/ml-sidecar-test"
+      }
+    }
+  ],
+  "runtime_port": 8080,
+  "runtime_user": "10001:10001",
+  "require_non_root_image": true,
+  "trivy_ignore_unfixed": false,
+  "runtime_tmpfs": [
+    "/app/tmp:rw,noexec,nosuid,size=32m,uid=10001,gid=10001"
+  ],
+  "runtime_env": {
+    "APP_ENV": "development",
+    "LISTEN_ADDR": "0.0.0.0:8080",
+    "RUN_MIGRATIONS_ON_START": "true",
+    "SESSION_SECRET": "ci_only_session_secret_0123456789abcdef"
+  },
+  "health_path": "/readyz",
+  "smoke_probes": [
+    {
+      "name": "healthz_ok",
+      "method": "GET",
+      "path": "/healthz",
+      "expect_status": [200],
+      "expect_contains": ["ok"]
+    },
+    {
+      "name": "readyz_ok",
+      "method": "GET",
+      "path": "/readyz",
+      "expect_status": [200],
+      "expect_contains": ["ready"]
+    }
+  ],
+  "browser_e2e": {
+    "dir": "e2e",
+    "image": "mcr.microsoft.com/playwright:v1.66.0-noble",
+    "test_cmd": "npm run test:e2e",
+    "audit_level": "moderate",
+    "audit_omit_dev": false,
+    "timeout_minutes": 5
+  }
+}

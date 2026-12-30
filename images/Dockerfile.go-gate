@@ -1,0 +1,44 @@
+FROM golang:1.27-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+ARG GOVULNCHECK_VERSION=v1.11.0
+ARG GOLANGCI_LINT_VERSION=v2.16.0
+ARG GITLEAKS_VERSION=v8.30.1
+ARG HADOLINT_VERSION=v2.17.0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl git gnupg jq ffmpeg shellcheck gcc libc6-dev unzip python3-venv \
+    && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/pgdg.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client-17 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Pre-installed lightweight Python test venv for offline companion suites
+RUN python3 -m venv /opt/ci-py-venv \
+    && /opt/ci-py-venv/bin/pip install --no-cache-dir \
+        "fastapi==0.115.12" \
+        "httpx==0.28.1"
+ENV PATH="/opt/ci-py-venv/bin:${PATH}"
+
+# Install pinned govulncheck
+RUN go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+
+# Install pinned golangci-lint (official installer)
+RUN curl -sSfL "https://raw.githubusercontent.com/golangci/golangci-lint/${GOLANGCI_LINT_VERSION}/install.sh" \
+    | sh -s -- -b /usr/local/bin "${GOLANGCI_LINT_VERSION}"
+
+# Install pinned gitleaks release binary for linux_x64
+RUN set -eux; \
+    VER="${GITLEAKS_VERSION#v}"; \
+    curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/${GITLEAKS_VERSION}/gitleaks_${VER}_linux_x64.tar.gz" -o /tmp/gl.tgz; \
+    tar -xzf /tmp/gl.tgz -C /usr/local/bin gitleaks; \
+    chmod +x /usr/local/bin/gitleaks; \
+    rm -f /tmp/gl.tgz
+
+# Install pinned hadolint release binary for Linux-x86_64
+RUN curl -fsSL "https://github.com/hadolint/hadolint/releases/download/${HADOLINT_VERSION}/hadolint-Linux-x86_64" -o /usr/local/bin/hadolint \
+    && chmod +x /usr/local/bin/hadolint
+
+WORKDIR /src

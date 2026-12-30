@@ -1,0 +1,22 @@
+# Private project profiles (keep only .gitkeep tracked)
+profiles/*.json
+
+# Local runtime artifacts, audit logs, reports, build outputs
+.audit/
+reports/
+build/
+bin/
+*.exe
+*.tar
+*.tar.gz
+*.tmp
+
+# Secrets & local env
+.env
+.env.*
+*.key
+*.pem
+
+# OS junk
+.DS_Store
+Thumbs.db
