@@ -22,6 +22,7 @@ type OutputPaths struct {
 
 func sanitizeReport(rep model.RunReport) model.RunReport {
 	cp := rep
+	cp.SyncSummary = secrules.RedactSecrets(cp.SyncSummary)
 	cp.Gates = make([]model.GateResult, len(rep.Gates))
 	for i, g := range rep.Gates {
 		g.Summary = secrules.RedactSecrets(g.Summary)
@@ -71,7 +72,11 @@ func RenderMarkdown(rep model.RunReport) string {
 	fmt.Fprintf(&b, "- **Overall:** **%s**\n", rep.Overall)
 	fmt.Fprintf(&b, "- **Branch / Commit:** `%s` / `%s`\n", rep.Branch, rep.CommitSHA)
 	fmt.Fprintf(&b, "- **Started:** `%s`\n", rep.StartedAt.UTC().Format(time.RFC3339))
-	fmt.Fprintf(&b, "- **Duration:** `%d ms`\n\n", rep.DurationMS)
+	fmt.Fprintf(&b, "- **Duration:** `%d ms`\n", rep.DurationMS)
+	if rep.SyncDurationMS > 0 || strings.TrimSpace(rep.SyncSummary) != "" {
+		fmt.Fprintf(&b, "- **Source Sync:** `%d ms` (%s)\n", rep.SyncDurationMS, strings.TrimSpace(rep.SyncSummary))
+	}
+	b.WriteString("\n")
 	b.WriteString("| Layer | Status | Duration | Summary |\n")
 	b.WriteString("|---|---|---:|---|\n")
 	for _, g := range rep.Gates {

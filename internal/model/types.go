@@ -176,15 +176,17 @@ type GateResult struct {
 }
 
 type RunReport struct {
-	RunID      string       `json:"run_id"`
-	Project    string       `json:"project"`
-	RepoPath   string       `json:"repo_path"`
-	CommitSHA  string       `json:"commit_sha"`
-	Branch     string       `json:"branch"`
-	StartedAt  time.Time    `json:"started_at"`
-	DurationMS int64        `json:"duration_ms"`
-	Overall    GateStatus   `json:"overall"`
-	Gates      []GateResult `json:"gates"`
+	RunID          string       `json:"run_id"`
+	Project        string       `json:"project"`
+	RepoPath       string       `json:"repo_path"`
+	CommitSHA      string       `json:"commit_sha"`
+	Branch         string       `json:"branch"`
+	StartedAt      time.Time    `json:"started_at"`
+	DurationMS     int64        `json:"duration_ms"`
+	SyncDurationMS int64        `json:"sync_duration_ms,omitempty"`
+	SyncSummary    string       `json:"sync_summary,omitempty"`
+	Overall        GateStatus   `json:"overall"`
+	Gates          []GateResult `json:"gates"`
 }
 
 var (

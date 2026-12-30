@@ -159,3 +159,38 @@ func TestWriteReportConcurrentTSVNoDuplicateHeaders(t *testing.T) {
 		t.Fatalf("expected 1 header + 12 rows = 13 lines, got %d:\n%s", len(lines), string(tsv))
 	}
 }
+
+func TestRenderMarkdownAndJSONIncludeSourceSync(t *testing.T) {
+	root := t.TempDir()
+	rep := model.RunReport{
+		RunID:          "20261230-233500-sync01",
+		Project:        "sync-demo",
+		CommitSHA:      "deadbeef",
+		Branch:         "main",
+		StartedAt:      time.Date(2026, 12, 30, 16, 35, 0, 0, time.UTC),
+		DurationMS:     5432,
+		SyncDurationMS: 1234,
+		SyncSummary:    "mode=incremental copied=2 unchanged=100 removed=0 API_KEY=secret_should_redact_123456",
+		Overall:        model.StatusPass,
+	}
+	paths, err := Write(root, rep)
+	if err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	mdBytes, _ := os.ReadFile(paths.MarkdownPath)
+	md := string(mdBytes)
+	if !strings.Contains(md, "**Source Sync:** `1234 ms`") {
+		t.Fatalf("report.md missing Source Sync line:\n%s", md)
+	}
+	if strings.Contains(md, "secret_should_redact_123456") {
+		t.Fatalf("SyncSummary secret leaked in report.md")
+	}
+	jBytes, _ := os.ReadFile(paths.JSONPath)
+	js := string(jBytes)
+	if !strings.Contains(js, `"sync_duration_ms": 1234`) || !strings.Contains(js, `"sync_summary":`) {
+		t.Fatalf("report.json missing sync fields:\n%s", js)
+	}
+	if strings.Contains(js, "secret_should_redact_123456") {
+		t.Fatalf("SyncSummary secret leaked in report.json")
+	}
+}

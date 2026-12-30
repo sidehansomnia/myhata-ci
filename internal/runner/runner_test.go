@@ -231,6 +231,7 @@ func TestPostgresPerfArgs(t *testing.T) {
 		"-c full_page_writes=off",
 		"-c max_wal_size=256MB",
 		"-c checkpoint_completion_target=0.9",
+		"-c max_connections=300",
 	} {
 		if !containsSubstr(joined, want) {
 			t.Fatalf("postgresRunArgs missing %q in %v", want, args)
@@ -437,6 +438,77 @@ func TestCustomChecksForLayerAndArgs(t *testing.T) {
 	}
 	if containsSubstr(rwJoined, "cargo test --locked;") {
 		t.Fatalf("writable command must be passed via positional arg, not shell-interpolated: %v", rwArgs)
+	}
+}
+
+func TestL2SummaryAndVetErrorFormatting(t *testing.T) {
+	errTO := fmt.Errorf("context deadline exceeded")
+	if got := formatVetFailure("", errTO); !containsSubstr(got, "context deadline exceeded") {
+		t.Fatalf("empty combined vet failure must include err text, got %q", got)
+	}
+	if got := formatVetFailure("vet stderr line", errTO); !containsSubstr(got, "vet stderr line") || !containsSubstr(got, "context deadline exceeded") {
+		t.Fatalf("non-empty vet failure must include combined output and err text, got %q", got)
+	}
+	if got := l2GateSummary(true, false, false, 0); containsSubstr(got, "prod-critical golangci-lint findings") {
+		t.Fatalf("infra/vet failure without critical lint MUST NOT mislabel as prod-critical lint findings: %q", got)
+	}
+	if got := l2GateSummary(true, false, true, 0); !containsSubstr(got, "prod-critical golangci-lint findings") {
+		t.Fatalf("real critical lint failure should mention prod-critical golangci-lint findings: %q", got)
+	}
+	if got := l2GateSummary(false, true, false, 2); !containsSubstr(got, "advisory") || !containsSubstr(got, "custom=2") {
+		t.Fatalf("warn summary unexpected: %q", got)
+	}
+}
+
+func TestL2VetTimeout(t *testing.T) {
+	if got := profileGoVetTimeout(model.ProjectProfile{}); got != 8*time.Minute {
+		t.Fatalf("default go vet timeout = %s, want 8m", got)
+	}
+	if got := profileGoVetTimeout(model.ProjectProfile{GoTestTimeoutMinutes: 12}); got != 12*time.Minute {
+		t.Fatalf("12m test timeout should scale vet timeout to 12m, got %s", got)
+	}
+	if got := profileGoVetTimeout(model.ProjectProfile{GoTestTimeoutMinutes: 25}); got != 15*time.Minute {
+		t.Fatalf("25m test timeout should cap vet timeout at 15m, got %s", got)
+	}
+}
+
+func TestL4FuzzArgsWritableWorkdir(t *testing.T) {
+	script := buildL4FuzzScript(10, 4)
+	for _, want := range []string{
+		"/tmp/fuzzwork",
+		"tar -C /src",
+		"cd /tmp/fuzzwork",
+		"-parallel=4",
+	} {
+		if !containsSubstr(script, want) {
+			t.Fatalf("L4 fuzz script missing %q:\n%s", want, script)
+		}
+	}
+	if containsSubstr(script, "-fuzzcachedir") {
+		t.Fatalf("L4 fuzz script must NOT pass internal -fuzzcachedir flag:\n%s", script)
+	}
+	args := buildL4FuzzArgs("myhata-ci-src-demo", script)
+	joined := joinSpace(args)
+	if !containsSubstr(joined, "-v myhata-ci-src-demo:/src:ro") {
+		t.Fatalf("L4 fuzz args must keep /src mounted read-only: %v", args)
+	}
+	if containsSubstr(joined, "-w /src ") {
+		t.Fatalf("L4 fuzz args must NOT set workdir to read-only /src: %v", args)
+	}
+}
+
+func TestIsHeavyProfile(t *testing.T) {
+	if isHeavyProfile(model.ProjectProfile{Name: "lite-api"}) {
+		t.Fatalf("simple Go API should not be classified as heavy")
+	}
+	if !isHeavyProfile(model.ProjectProfile{Name: "pg-app", NeedsPostgres: true}) {
+		t.Fatalf("NeedsPostgres profile must be heavy")
+	}
+	if !isHeavyProfile(model.ProjectProfile{Name: "multi-web", WebSuites: []model.WebSuite{{Name: "a"}, {Name: "b"}}}) {
+		t.Fatalf("profile with >=2 web suites must be heavy")
+	}
+	if !isHeavyProfile(model.ProjectProfile{Name: "pw-app", BrowserE2E: &model.BrowserE2EConfig{Dir: "e2e"}}) {
+		t.Fatalf("BrowserE2E profile must be heavy")
 	}
 }
 

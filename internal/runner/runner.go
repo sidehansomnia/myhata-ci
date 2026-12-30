@@ -137,6 +137,45 @@ func profileGoTestTimeout(p model.ProjectProfile) time.Duration {
 	return 8 * time.Minute
 }
 
+func profileGoVetTimeout(p model.ProjectProfile) time.Duration {
+	t := profileGoTestTimeout(p)
+	if t < 8*time.Minute {
+		return 8 * time.Minute
+	}
+	if t > 15*time.Minute {
+		return 15 * time.Minute
+	}
+	return t
+}
+
+func isHeavyProfile(p model.ProjectProfile) bool {
+	return p.NeedsPostgres || len(p.WebSuites) >= 2 || p.BrowserE2E != nil
+}
+
+func formatVetFailure(combined string, err error) string {
+	trimmed := strings.TrimSpace(combined)
+	if err == nil {
+		return trimmed
+	}
+	if trimmed == "" {
+		return fmt.Sprintf("go vet failed: %v", err)
+	}
+	return fmt.Sprintf("%s\n(error: %v)", trimmed, err)
+}
+
+func l2GateSummary(failed, warned, hasCriticalLint bool, customCount int) string {
+	if failed {
+		if hasCriticalLint {
+			return fmt.Sprintf("SAST failed: prod-critical golangci-lint findings (custom=%d)", customCount)
+		}
+		return fmt.Sprintf("SAST failed (go vet, lint error, or critical secrule, custom=%d)", customCount)
+	}
+	if warned {
+		return fmt.Sprintf("prod-critical OK; advisory SAST/secrules reported findings (custom=%d)", customCount)
+	}
+	return "go vet, prod-critical & advisory golangci-lint, and secrules clean"
+}
+
 func profileDockerBuildTimeout(p model.ProjectProfile) time.Duration {
 	if p.DockerBuildTimeoutMinutes > 0 {
 		return time.Duration(p.DockerBuildTimeoutMinutes) * time.Minute
@@ -253,6 +292,7 @@ func postgresRunArgs(containerName, netName, pgImg, pgDB, pgPass, tmpfsSize stri
 		"-c", "full_page_writes=off",
 		"-c", "max_wal_size=256MB",
 		"-c", "checkpoint_completion_target=0.9",
+		"-c", "max_connections=300",
 	}
 }
 
@@ -431,14 +471,34 @@ func RunProfile(ctx context.Context, p model.ProjectProfile, opts Options) (mode
 		}
 	}()
 
+	// Serialize heavy multi-suite/Postgres runs across concurrent myhata-ci processes to avoid CPU saturation & Vitest timeouts.
+	if isHeavyProfile(p) && strings.TrimSpace(os.Getenv("MYHATA_CI_DISABLE_HEAVY_LOCK")) != "1" {
+		heavyLockPath := filepath.Join(opts.CIRoot, ".audit", ".lock-global-heavy")
+		waitStart := time.Now()
+		releaseHeavy, lockErr := dockerexec.AcquireFileLock(ctx, heavyLockPath, 30*time.Minute)
+		if lockErr != nil {
+			return model.RunReport{}, report.OutputPaths{}, fmt.Errorf("acquire heavy CI slot: %w", lockErr)
+		}
+		if waited := time.Since(waitStart); waited > time.Second {
+			fmt.Printf("[%s] %-16s OK (%dms) — waited for heavy CI slot\n", p.Name, "HEAVY_SLOT", waited.Milliseconds())
+		}
+		defer releaseHeavy()
+	}
+
 	// Sync source once to native Linux ext4 volume for L1-L5 (and standalone L6 with BrowserE2E).
 	srcMount := dockerexec.DockerMountPath(p.RepoPath)
 	if needsSourceSync(p, opts.Layers) {
 		volName, syncSummary, syncMS, syncErr := syncSourceToVolume(ctx, opts.CIRoot, runID, p)
+		rep.SyncDurationMS = syncMS
 		if syncErr != nil {
+			if _, daemonErr := dockerexec.CheckDaemon(ctx); daemonErr != nil {
+				return model.RunReport{}, report.OutputPaths{}, fmt.Errorf("docker daemon unavailable during source sync (%dms): %w", syncMS, daemonErr)
+			}
+			rep.SyncSummary = "fallback-bind-mount: " + syncErr.Error()
 			fmt.Printf("[%s] WARN: ext4 sync failed (%dms), falling back to bind-mount: %v\n", p.Name, syncMS, syncErr)
 		} else {
 			srcMount = volName
+			rep.SyncSummary = syncSummary
 			fmt.Printf("[%s] %-16s %s (%dms) — %s\n", p.Name, "SRC_EXT4_SYNC", "OK", syncMS, syncSummary)
 		}
 	}
@@ -885,6 +945,7 @@ func runL2SAST(ctx context.Context, p model.ProjectProfile, ciRoot, runID, srcMo
 	var notes []string
 	failed := false
 	warned := false
+	hasCriticalLint := false
 	if secErr != nil {
 		failed = true
 		notes = append(notes, "=== SECRULES ERROR ===\n"+secErr.Error())
@@ -900,10 +961,10 @@ func runL2SAST(ctx context.Context, p model.ProjectProfile, ciRoot, runID, srcMo
 		}
 		vetArgs = append(vetArgs, dockerexec.CacheVolumeMounts()...)
 		vetArgs = append(vetArgs, "-w", "/src", GoGateImage, "go", "vet", "./...")
-		vetRes, vetErr := dockerexec.DockerRunManaged(ctx, 4*time.Minute, "myhata-ci-l2-vet-"+runID, vetArgs...)
+		vetRes, vetErr := dockerexec.DockerRunManaged(ctx, profileGoVetTimeout(p), "myhata-ci-l2-vet-"+runID, vetArgs...)
 		if vetErr != nil {
 			failed = true
-			notes = append(notes, "=== GO VET ===\n"+vetRes.Combined())
+			notes = append(notes, "=== GO VET ===\n"+formatVetFailure(vetRes.Combined(), vetErr))
 		} else {
 			notes = append(notes, "=== GO VET ===\nOK")
 		}
@@ -965,6 +1026,7 @@ fi`
 					} else {
 						if len(crit) > 0 {
 							failed = true
+							hasCriticalLint = true
 							notes = append(notes, fmt.Sprintf("=== GOLANGCI-LINT PROD CRITICAL (BLOCKING: %d) ===\n%s", len(crit), strings.Join(crit, "\n")))
 						} else {
 							notes = append(notes, "=== GOLANGCI-LINT PROD CRITICAL (BLOCKING: 0) ===\nOK")
@@ -1009,18 +1071,12 @@ fi`
 	}
 
 	status := model.StatusPass
-	summary := "go vet, prod-critical & advisory golangci-lint, and secrules clean"
 	if failed {
 		status = model.StatusFail
-		if strings.Contains(strings.Join(notes, "\n"), "BLOCKING: 0") {
-			summary = fmt.Sprintf("SAST failed (go vet, lint error, or critical secrule, custom=%d)", customCount)
-		} else {
-			summary = fmt.Sprintf("SAST failed: prod-critical golangci-lint findings (custom=%d)", customCount)
-		}
 	} else if warned {
 		status = model.StatusWarn
-		summary = fmt.Sprintf("prod-critical OK; advisory SAST/secrules reported findings (custom=%d)", customCount)
 	}
+	summary := l2GateSummary(failed, warned, hasCriticalLint, customCount)
 	return model.GateResult{
 		Layer:      model.LayerL2SAST,
 		Status:     status,
@@ -1420,6 +1476,34 @@ javac -encoding UTF-8 -d /tmp/andwork/classes "${JAVA_SRCS[@]}"
 	}
 }
 
+func buildL4FuzzScript(secs, par int) string {
+	return fmt.Sprintf(`set -euo pipefail
+mkdir -p /tmp/fuzzwork
+tar -C /src --exclude=.git --exclude=node_modules --exclude=build --exclude=dist --exclude=vendor --exclude=.audit --exclude=reports -cf - . | tar -C /tmp/fuzzwork -xf -
+cd /tmp/fuzzwork
+FOUND=0
+PKGS=$(find . \( -name node_modules -o -name .git -o -name build -o -name dist -o -name vendor -o -name .audit -o -name reports \) -prune -o -name '*_test.go' -exec grep -l '^func Fuzz' {} + | xargs -r -n1 dirname | sort -u || true)
+for pkg in $PKGS; do
+  fuzzes=$(go test -list '^Fuzz' "$pkg" 2>/dev/null | grep '^Fuzz' || true)
+  for fn in $fuzzes; do
+    FOUND=$((FOUND+1))
+    echo "--- FUZZ $pkg :: $fn (%ds) ---"
+    go test -run='^$' -fuzz="^${fn}$" -fuzztime=%ds -fuzzminimizetime=1s -parallel=%d "$pkg"
+  done
+done
+echo "FUZZ_COUNT=$FOUND"`, secs, secs, par)
+}
+
+func buildL4FuzzArgs(srcMount, script string) []string {
+	args := []string{
+		"--rm",
+		"-v", srcMount + ":/src:ro",
+	}
+	args = append(args, dockerexec.CacheVolumeMounts()...)
+	args = append(args, "-w", "/tmp", GoGateImage, "bash", "-c", script)
+	return args
+}
+
 func runL4Fuzz(ctx context.Context, p model.ProjectProfile, runID, srcMount string, parallelLimit int) model.GateResult {
 	start := time.Now()
 	if !hasGoMod(p.RepoPath) {
@@ -1452,25 +1536,8 @@ func runL4Fuzz(ctx context.Context, p model.ProjectProfile, runID, srcMount stri
 		par = parallelLimit
 	}
 
-	script := fmt.Sprintf(`set -euo pipefail
-FOUND=0
-PKGS=$(find . \( -name node_modules -o -name .git -o -name build -o -name dist -o -name vendor -o -name .audit -o -name reports \) -prune -o -name '*_test.go' -exec grep -l '^func Fuzz' {} + | xargs -r -n1 dirname | sort -u || true)
-for pkg in $PKGS; do
-  fuzzes=$(go test -list '^Fuzz' "$pkg" 2>/dev/null | grep '^Fuzz' || true)
-  for fn in $fuzzes; do
-    FOUND=$((FOUND+1))
-    echo "--- FUZZ $pkg :: $fn (%ds) ---"
-    go test -run='^$' -fuzz="^${fn}$" -fuzztime=%ds -fuzzminimizetime=1s -parallel=%d "$pkg"
-  done
-done
-echo "FUZZ_COUNT=$FOUND"`, secs, secs, par)
-
-	args := []string{
-		"--rm",
-		"-v", srcMount + ":/src:ro",
-	}
-	args = append(args, dockerexec.CacheVolumeMounts()...)
-	args = append(args, "-w", "/src", GoGateImage, "bash", "-c", script)
+	script := buildL4FuzzScript(secs, par)
+	args := buildL4FuzzArgs(srcMount, script)
 
 	res, err := dockerexec.DockerRunManaged(ctx, timeout, "myhata-ci-l4-fuzz-"+runID, args...)
 	out := res.Combined()
